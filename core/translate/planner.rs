@@ -471,6 +471,18 @@ fn link_with_window(
     }
     expr_vector_size(expr)?;
     if let Some(windows) = windows {
+        // An inline `OVER (base ...)` spec chains to a named window from the
+        // SELECT's WINDOW clause. Unlike WINDOW-clause chaining (which only
+        // sees earlier definitions), any named definition is a candidate and
+        // a missing base is an error — mirroring `sqlite3WindowChain` as
+        // invoked from `sqlite3WindowUpdate` (window.c:676).
+        let over_effective: std::borrow::Cow<'_, ast::Over> = match over_clause {
+            ast::Over::Window(window) if window.base.is_some() => std::borrow::Cow::Owned(
+                ast::Over::Window(chain_inline_window_base(window, named_windows, windows)?),
+            ),
+            _ => std::borrow::Cow::Borrowed(over_clause),
+        };
+        let over_clause: &ast::Over = &over_effective;
         // Per-function effective frame: built-ins with a coerced frame
         // (rank, row_number, etc.) override the user clause; aggregates
         // and first_value/last_value/nth_value honor it, defaulting to
@@ -675,6 +687,63 @@ fn reject_unsupported_frame(frame: &crate::translate::plan::Frame) -> Result<()>
 /// their OVER clauses are equivalent AND their coerced frames match —
 /// functions with the same OVER but conflicting frames get separate
 /// `Window` entries so each compiles to its own ephemeral-table pass.
+/// Merge an inline `OVER (base ...)` window spec with its named base window,
+/// mirroring SQLite's `sqlite3WindowChain` (window.c:1276): the chained spec
+/// may not have its own PARTITION BY, may not add ORDER BY when the base has
+/// one, and the base may not carry an explicit frame. The merged spec
+/// inherits the base's PARTITION BY (and ORDER BY when the spec has none),
+/// keeps its own frame clause, and drops the base reference.
+fn chain_inline_window_base(
+    window: &ast::Window,
+    named_windows: &[crate::translate::plan::NamedWindowDef],
+    windows: &[Window],
+) -> Result<ast::Window> {
+    let base = window.base.as_ref().expect("caller checked base.is_some()");
+    let base_name = normalize_ident(base.as_str());
+    let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
+        crate::bail_parse_error!("no such window: {}", base_name);
+    };
+    if !window.partition_by.is_empty() {
+        crate::bail_parse_error!("cannot override PARTITION clause of window: {}", base_name);
+    }
+    // The def's bound clauses move into the first resolved `Window` attached
+    // under this name (`NamedWindowDef::bound` is taken there); read whichever
+    // currently holds them.
+    let (base_partition, base_order) = match base_def.bound.as_ref() {
+        Some(bound) => (bound.partition_by.clone(), bound.order_by.clone()),
+        None => {
+            let sister = windows
+                .iter()
+                .rfind(|w| w.name.as_deref() == Some(base_name.as_str()))
+                .expect("sister Window must exist after the named def's bound was taken");
+            (sister.partition_by.clone(), sister.order_by.clone())
+        }
+    };
+    if !base_order.is_empty() && !window.order_by.is_empty() {
+        crate::bail_parse_error!("cannot override ORDER BY clause of window: {}", base_name);
+    }
+    if base_def.user_frame_clause.is_some() {
+        crate::bail_parse_error!(
+            "cannot override frame specification of window: {}",
+            base_name
+        );
+    }
+    let mut merged = window.clone();
+    merged.base = None;
+    merged.partition_by = base_partition.into_iter().map(Box::new).collect();
+    if merged.order_by.is_empty() {
+        merged.order_by = base_order
+            .into_iter()
+            .map(|(expr, order, nulls)| ast::SortedColumn {
+                expr: Box::new(expr),
+                order: Some(order),
+                nulls,
+            })
+            .collect();
+    }
+    Ok(merged)
+}
+
 fn resolve_window<'a>(
     windows: &'a mut Vec<Window>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
