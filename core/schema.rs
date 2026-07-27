@@ -12,9 +12,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindingBehavior, WalkControl,
 };
-use crate::translate::index::{
-    reject_explicit_nulls, resolve_index_method_parameters, resolve_sorted_columns,
-};
+use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
 use crate::types::{IOResult, ImmutableRecord};
 use crate::util::{exprs_are_equivalent, normalize_ident};
@@ -1880,6 +1878,7 @@ impl Schema {
                             column_indices_and_sort_orders,
                             unique_set.conflict_clause,
                             &unique_set.collations,
+                            &unique_set.nulls_orders,
                         )?))?;
                     } else if mvcc_enabled {
                         // In MVCC mode, automatic indices might not be fully populated yet during recovery
@@ -4439,9 +4438,9 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                     conflict_clause,
                 } = &c.constraint
                 {
-                    reject_explicit_nulls(columns)?;
                     let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
                     let mut unique_collations = Vec::try_with_capacity_ext(columns.len())?;
+                    let mut nulls_orders = Vec::try_with_capacity_ext(columns.len())?;
                     for column in columns {
                         let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
                         match expr {
@@ -4458,8 +4457,8 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                             }
                         }
                         unique_collations.try_push(collation)?;
+                        nulls_orders.try_push(column.nulls)?;
                     }
-                    let nulls_orders = try_vec![None; unique_columns.len()]?;
                     let unique_set = UniqueSet {
                         columns: unique_columns,
                         collations: unique_collations,
@@ -5859,6 +5858,7 @@ impl Index {
         column_indices_and_sort_orders: Vec<(usize, SortOrder)>,
         conflict_clause: Option<ResolveType>,
         collation_overrides: &[Option<CollationSeq>],
+        nulls_order_overrides: &[Option<NullsOrder>],
     ) -> Result<Index> {
         let (index_name, root_page) = auto_index;
 
@@ -5879,7 +5879,7 @@ impl Index {
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(col.name.as_ref().unwrap()),
                     order: *sort_order,
-                    nulls_order: None,
+                    nulls_order: nulls_order_overrides.get(i).copied().flatten(),
                     pos_in_table,
                     collation: collation_overrides
                         .get(i)
@@ -6513,6 +6513,7 @@ mod tests {
             vec![(1, SortOrder::Asc)],
             None,
             &[],
+            &[],
         )?;
 
         assert_eq!(index.name, "sqlite_autoindex_t1_1");
@@ -6543,6 +6544,7 @@ mod tests {
                 ("sqlite_autoindex_t1_2".to_string(), 3),
                 vec![(1, SortOrder::Asc)],
                 None,
+                &[],
                 &[],
             )?,
         ];
@@ -6590,12 +6592,14 @@ mod tests {
                 vec![(1, SortOrder::Asc)],
                 None,
                 &[],
+                &[],
             )?,
             Index::automatic_from_unique(
                 &table,
                 ("sqlite_autoindex_t1_3".to_string(), 4),
                 vec![(2, SortOrder::Asc), (3, SortOrder::Asc)],
                 None,
+                &[],
                 &[],
             )?,
         ];
@@ -6636,6 +6640,7 @@ mod tests {
             ("sqlite_autoindex_t1_1".to_string(), 2),
             vec![(0, SortOrder::Asc), (1, SortOrder::Asc)],
             None,
+            &[],
             &[],
         )?;
 
@@ -6793,6 +6798,7 @@ mod tests {
                 ("sqlite_autoindex_t1_1".to_string(), 2),
                 vec![(0, SortOrder::Asc)],
                 None,
+                &[],
                 &[],
             )?,
             Index::automatic_from_primary_key(
