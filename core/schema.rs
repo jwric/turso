@@ -1846,6 +1846,7 @@ impl Schema {
                             unique_set.columns.len(),
                             unique_set.conflict_clause,
                             &unique_set.collations,
+                            &unique_set.nulls_orders,
                         )?))?;
                     } else if mvcc_enabled {
                         // In MVCC mode, automatic indices might not be fully populated yet during recovery
@@ -2628,6 +2629,7 @@ impl TryClone for UniqueSet {
         Ok(Self {
             columns: self.columns.try_clone()?,
             collations: self.collations.try_clone()?,
+            nulls_orders: self.nulls_orders.try_clone()?,
             is_primary_key: self.is_primary_key,
             conflict_clause: self.conflict_clause,
         })
@@ -2637,6 +2639,7 @@ impl TryClone for UniqueSet {
 // Copy enums stored as `Vec` elements: their clone cannot allocate.
 crate::alloc::impl_try_clone_via_clone!(
     turso_parser::ast::SortOrder,
+    turso_parser::ast::NullsOrder,
     crate::translate::collate::CollationSeq,
 );
 
@@ -3087,6 +3090,7 @@ pub struct UniqueSet {
     /// e.g. `PRIMARY KEY(a COLLATE NOCASE)`. Parallel to `columns`; `None`
     /// falls back to the column definition's collation.
     pub collations: Vec<Option<CollationSeq>>,
+    pub nulls_orders: Vec<Option<NullsOrder>>,
     pub is_primary_key: bool,
     pub conflict_clause: Option<ResolveType>,
 }
@@ -4405,9 +4409,8 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                     if *auto_increment {
                         has_autoincrement = true;
                     }
-                    reject_explicit_nulls(columns)?;
-
                     let mut pk_collations = Vec::try_with_capacity_ext(columns.len())?;
+                    let mut pk_nulls_orders = Vec::try_with_capacity_ext(columns.len())?;
                     for column in columns {
                         let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
                         let col_name = match expr {
@@ -4422,10 +4425,12 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                         primary_key_columns
                             .try_push((col_name, column.order.unwrap_or(SortOrder::Asc)))?;
                         pk_collations.try_push(collation)?;
+                        pk_nulls_orders.try_push(column.nulls)?;
                     }
                     unique_sets_constraints.try_push(UniqueSet {
                         columns: primary_key_columns.try_clone()?,
                         collations: pk_collations,
+                        nulls_orders: pk_nulls_orders,
                         is_primary_key: true,
                         conflict_clause: *conflict_clause,
                     })?;
@@ -4454,9 +4459,11 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                         }
                         unique_collations.try_push(collation)?;
                     }
+                    let nulls_orders = try_vec![None; unique_columns.len()]?;
                     let unique_set = UniqueSet {
                         columns: unique_columns,
                         collations: unique_collations,
+                        nulls_orders,
                         is_primary_key: false,
                         conflict_clause: *conflict_clause,
                     };
@@ -4638,6 +4645,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                             unique_sets_columns.try_push(UniqueSet {
                                 columns: try_vec![(name.clone(), order)]?,
                                 collations: try_vec![None]?,
+                                nulls_orders: try_vec![None]?,
                                 is_primary_key: true,
                                 conflict_clause: *conflict_clause,
                             })?;
@@ -4662,6 +4670,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                             unique_sets_columns.try_push(UniqueSet {
                                 columns: try_vec![(name.clone(), order)]?,
                                 collations: try_vec![None]?,
+                                nulls_orders: try_vec![None]?,
                                 is_primary_key: false,
                                 conflict_clause: *conflict,
                             })?;
@@ -5795,6 +5804,7 @@ impl Index {
         column_count: usize,
         conflict_clause: Option<ResolveType>,
         collation_overrides: &[Option<CollationSeq>],
+        nulls_order_overrides: &[Option<NullsOrder>],
     ) -> Result<Index> {
         let has_primary_key_index =
             table.get_rowid_alias_column().is_none() && !table.primary_key_columns.is_empty();
@@ -5814,7 +5824,7 @@ impl Index {
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(col_name),
                     order: *order,
-                    nulls_order: None,
+                    nulls_order: nulls_order_overrides.get(i).copied().flatten(),
                     pos_in_table,
                     collation: collation_overrides
                         .get(i)
@@ -6409,6 +6419,7 @@ mod tests {
             1,
             None,
             &[],
+            &[],
         )
         .unwrap();
     }
@@ -6422,6 +6433,7 @@ mod tests {
             ("sqlite_autoindex_t1_1".to_string(), 2),
             2,
             None,
+            &[],
             &[],
         )?;
 
@@ -6447,6 +6459,7 @@ mod tests {
             ("sqlite_autoindex_t1_1".to_string(), 2),
             1,
             None,
+            &[],
             &[],
         )
         .unwrap();
@@ -6485,6 +6498,7 @@ mod tests {
             1,
             None,
             &[],
+            &[],
         );
         assert!(result.is_err());
     }
@@ -6521,6 +6535,7 @@ mod tests {
                 ("sqlite_autoindex_t1_1".to_string(), 2),
                 1,
                 None,
+                &[],
                 &[],
             )?,
             Index::automatic_from_unique(
@@ -6566,6 +6581,7 @@ mod tests {
                 ("sqlite_autoindex_t1_1".to_string(), 2),
                 1,
                 None,
+                &[],
                 &[],
             )?,
             Index::automatic_from_unique(
@@ -6646,6 +6662,7 @@ mod tests {
             1,
             None,
             &[],
+            &[],
         )?;
 
         assert_eq!(index.name, "sqlite_autoindex_t1_1");
@@ -6668,6 +6685,7 @@ mod tests {
             ("sqlite_autoindex_t1_1".to_string(), 2),
             2,
             None,
+            &[],
             &[],
         )?;
 
@@ -6782,6 +6800,7 @@ mod tests {
                 ("sqlite_autoindex_t1_2".to_string(), 3),
                 1,
                 None,
+                &[],
                 &[],
             )?,
         ];
