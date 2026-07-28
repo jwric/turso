@@ -1,6 +1,11 @@
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use std::time::{Instant as PlatformInstant, SystemTime as PlatformSystemTime, UNIX_EPOCH as PLATFORM_UNIX_EPOCH};
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use web_time::{Instant as PlatformInstant, SystemTime as PlatformSystemTime, UNIX_EPOCH as PLATFORM_UNIX_EPOCH};
+
 /// A monotonic instant in time, backed by `std::time::Instant`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonotonicInstant(u128);
@@ -11,7 +16,7 @@ impl MonotonicInstant {
     }
 
     pub fn now() -> Self {
-        static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        static EPOCH: LazyLock<PlatformInstant> = LazyLock::new(PlatformInstant::now);
         let elapsed = EPOCH.elapsed();
         MonotonicInstant(elapsed.as_nanos())
     }
@@ -60,8 +65,8 @@ const MICROS_PER_SEC: u32 = 1_000_000;
 
 impl WallClockInstant {
     pub fn now() -> Self {
-        let duration = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let duration = PlatformSystemTime::now()
+            .duration_since(PLATFORM_UNIX_EPOCH)
             .expect("system time before Unix epoch");
         WallClockInstant {
             secs: duration.as_secs() as i64,
